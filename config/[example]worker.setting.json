@@ -14,6 +14,7 @@
     "streamMergeForceMerge": false,
     "noMerge": false,
     "forceMerge": false,
+    "forceRedownload": false,
     "enableDelAfterDone": false,
     "pauseAfterDone": true,
     "debug": false

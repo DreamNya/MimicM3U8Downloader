@@ -121,9 +121,10 @@ https://wwbwh.lanzouw.com/b01d72je4h
 | `streamMergeFMP4`       | boolean          | `false`    | 流式合并时输出格式为fMP4<br />（启用后忽略`streamMergeForceMerge`）                                                                              |
 | `streamMergeForceMerge` | boolean          | `false`    | 流式合并断点续传时强制将多个mp4片段合并为1个mp4文件                                                                                              |
 | `noMerge`               | boolean          | `false`    | 分片下载完毕不自动合并                                                                                                                           |
-| `forceMerge`            | boolean          | `false`    | 下分片下载不完整时强制合并                                                                                                                       |
-| `skipFailedSegments`    | boolean          | `false`    | 跳过最终下载失败的媒体分片<br />首个媒体分片和 `EXT-X-MAP` 下载失败时会终止任务                                                                  |
-| `maxFailedSegments`     | number \| string | `0`        | 最多可跳过的分片数<br />整数 `3` 允许跳过 3 片，`"10%"` 按 `range` 选中的媒体分片数计算并向下取整<br />省略或传入小于 1 的数值表示无上限         |
+| `forceMerge`            | boolean          | `false`    | 分片下载不完整时强制合并                                                                                                                         |
+| `forceRedownload`       | boolean          | `false`    | 断点续传缓存校验失败后是否强制清空缓存重新下载                                                                                                   |
+| `skipFailedSegments`    | boolean          | `false`    | 分片下载失败后是否跳过                                                                                                                           |
+| `maxFailedSegments`     | number \| string | `0`        | 最多可跳过的失败分片数<br />整数 `3` 允许跳过 3 片，`"10%"` 按 `range` 选中的媒体分片数计算并向下取整<br />省略或传入小于 1 的数值表示无上限     |
 | `enableDelAfterDone`    | boolean          | `false`    | 下载完毕后删除临时文件夹                                                                                                                         |
 | `pauseAfterDone`        | boolean          | `true`     | 下载完毕后暂停交互窗口                                                                                                                           |
 | `debug`                 | boolean          | `false`    | 记录debug中间产物                                                                                                                                |
@@ -173,6 +174,17 @@ https://wwbwh.lanzouw.com/b01d72je4h
 > 流式实时合并模式，会将分片下载到内存，然后直接通过管道传递给FFmpeg进行合并且流式写入磁盘，这样则减少了额外的读写I/O  
 > 流式实时合并最多将[并发数]个分片暂存在内存中（而非所有分片），无需担心内存溢出  
 > 假设并发数为16、分片平均大小500KB，则最多额外占用16*500KB=8MB内存
+
+#### 断点续传与缓存校验
+
+同一 `workDir` 和 `saveName` 共用一个临时目录
+> 请避免不同视频任务使用相同 `workDir` 和 `saveName`
+
+- 下载器在临时目录的 `download_metadata.json` 中保存原始 Payload、生效配置、分片总数、选中数量、时长、MAP 标记以及 FFmpeg 解析的音视频信息
+- 每次断点续传时会先校验视频合并关键参数 `range`、实际选中的分片索引、原始和选中分片数、是否有 MAP、`streamMerge`、流式模式下的 `streamMergeFMP4`以及通过 FFmpeg 比较音视频流的数量、顺序、编码、视频分辨率、音频采样率和声道布局
+  - 视频合并非关键参数不会进行校验，例如：URL、鉴权信息、密钥、IV、并发数等
+  - 关键参数校验**通过**后，下载器会将当前任务和断点续传任务*视为*同一任务，继续进行下载合并
+  - 关键参数校验**失败**后，如果参数`forceRedownload`仍默认为`false`则抛出错误终止下载，显式传入`true`后将清空旧缓存重新下载
 
 #### range设置格式
 
@@ -234,7 +246,7 @@ function BTOA(str: string): string {
 ### 模式一：CLI 命令行
 
 直接在CLI中通过`--`传递参数  
-_--headers必须为标准JSON_
+*--headers必须为标准JSON*
 
 - **Node.js模式**
 
@@ -421,7 +433,7 @@ npm run test:hls:serve:cached    # 读取缓存并启动本地服务
 npm run test:hls:resume          # 完整 Worker 的 AES-128 fMP4 续传
 ```
 
-- 更多测试参数见 [本地 HLS 测试入口](./tests/local-hls/cli.mjs)。
+- 更多测试参数见 [本地 HLS 测试入口](./tests/local-hls/cli.mjs)
 
 ### TODO
 

@@ -4,10 +4,10 @@ import { formatTime, getErrorMessage } from "#src/common/utils.ts";
 import { M3u8Parser, type Segment } from "#src/core/m3u8Parser.ts";
 import { progressTracker } from "#src/core/progressTracker.ts";
 import { getSegmentFailureLimit } from "#src/core/segment/failureLimit.ts";
-import { filterSegmentsByRange, initResumableDownload, initStreamMergeState, preflightKeys } from "#src/core/segment/index.ts";
+import { filterSegmentsByRange } from "#src/core/segment/index.ts";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { handleMapAndInfo } from "./metadataHandler.ts";
+import { prepareDownload } from "./metadataHandler.ts";
 import { startNormalDownload } from "./normalDownloader.ts";
 import { streamMergeWithFFmpeg } from "./streamDownloader.ts";
 
@@ -31,16 +31,10 @@ export class M3U8Downloader {
             logger.log(`开始解析：${config.url}`, { colorful: true });
 
             const parser = new M3u8Parser(config.url);
-            const {
-                segments: rawSegments,
-                totalDuration: rawTotalDuration,
-                mapInfo,
-                rawMasterContent,
-                rawMediaContent,
-            } = await parser.parse();
+            const parsed = await parser.parse();
+            const { segments: rawSegments, totalDuration: rawTotalDuration, mapInfo, rawMasterContent, rawMediaContent } = parsed;
             const segments: Segment[] = filterSegmentsByRange(config.range, rawSegments);
             const totalDuration: number = segments.reduce((duration, segment) => duration + segment.duration, 0);
-            this.#logFiles(segments, rawMasterContent, rawMediaContent);
             if (segments.length === 0 || totalDuration === 0) {
                 throw new Error("解析失败：分片数量为0 或 分片总时长为0");
             }
@@ -48,23 +42,14 @@ export class M3U8Downloader {
             logger.log(`文件时长：${formatTime(rawTotalDuration)}, 选择时长：${formatTime(totalDuration)}`);
             logger.log(`总分片：${rawSegments.length}, 选择分片：${segments.length}`);
 
-            // 预检密钥
-            await preflightKeys(segments, mapInfo?.keyInfo);
-            // 预载流式断点状态
-            const streamState = config.streamMerge
-                ? await initStreamMergeState(this.#stateFilePath, segments.length, config.streamMergeFMP4)
-                : null;
-            // 初始化断点续传
-            const isResumable = config.streamMerge
-                ? // 流式断点状态校验
-                  streamState !== null && streamState.nextOffset > 0
-                : // 如果指定了分片范围则强制全量下载
-                  config.range
-                  ? false
-                  : await initResumableDownload();
-
-            // 处理 MAP 文件的下载与信息读取
-            const firstSegmentPath = await handleMapAndInfo(mapInfo, isResumable, segments, this.#mapPath);
+            const { firstSegmentPath, streamState } = await prepareDownload(
+                parsed,
+                segments,
+                totalDuration,
+                this.#mapPath,
+                this.#stateFilePath
+            );
+            this.#logFiles(segments, rawMasterContent, rawMediaContent);
             const failureLimit = getSegmentFailureLimit(segments.length, config);
 
             let skipCleanup = false;

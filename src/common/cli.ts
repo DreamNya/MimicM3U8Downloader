@@ -31,12 +31,13 @@ const defaultConfig: DownloadOptions = {
     streamMergeForceMerge: false,
     noMerge: false,
     forceMerge: false,
+    forceRedownload: false,
     enableDelAfterDone: false,
     pauseAfterDone: true,
     debug: false,
 };
 
-export const config: Readonly<DownloadRuntimeConfig> = await initConfig().catch(async (err) => {
+export const { config, originalPayload, payload } = await initConfig().catch(async (err) => {
     console.error(err);
     process.exitCode = 1;
     return await safetyExit(true);
@@ -44,7 +45,11 @@ export const config: Readonly<DownloadRuntimeConfig> = await initConfig().catch(
 
 logger.init(config.tempDir);
 
-async function initConfig(): Promise<Readonly<DownloadRuntimeConfig>> {
+async function initConfig(): Promise<{
+    config: Readonly<DownloadRuntimeConfig>;
+    originalPayload: UserPayload;
+    payload: DownloadInputConfig;
+}> {
     // 解析命令行参数
     const { values } = parseArgs({
         options: {
@@ -68,20 +73,24 @@ async function initConfig(): Promise<Readonly<DownloadRuntimeConfig>> {
 
     const userConfig: UserPayload = parseUserConfig(values, defaultConfig);
 
-    const config = await formatConfig({
+    const payload = {
         ...defaultConfig,
         ...globalConfig,
         ...userConfig,
-    });
+    };
+    const config = await formatConfig(payload);
 
     if (!config.url || !config.saveName || !config.workDir) {
         throw new Error("❌ 错误：配置中缺少核心参数 url / saveName / workDir");
     }
-    return config;
+    return { config, originalPayload: userConfig, payload: { ...payload, saveName: config.saveName, workDir: config.workDir } };
 }
 
 async function formatConfig(config: DownloadInputConfig): Promise<DownloadRuntimeConfig> {
     const { skipFailedSegments, maxFailedSegments, totalTimeout } = config;
+    if (typeof config.forceRedownload !== "boolean") {
+        throw new Error("forceRedownload 必须是布尔值");
+    }
     if (typeof skipFailedSegments !== "boolean") {
         throw new Error("skipFailedSegments 必须是布尔值");
     }

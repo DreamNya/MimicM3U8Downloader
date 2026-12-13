@@ -19,9 +19,11 @@ let initMap;
 let root;
 let server;
 let interceptRequest;
+let assets;
 
 before(async () => {
     const { files } = await getFixtures(12, "disk");
+    assets = files;
     root = await mkdtemp(path.join(os.tmpdir(), "mimic-hls-test-"));
     initMap = files.get("/fmp4/init.mp4");
     const rangedMapPlaylist = files
@@ -124,6 +126,187 @@ test("the Worker fetches only the declared byte range of an fMP4 MAP", async () 
     ]);
     assert.deepEqual(await readFile(path.join(root, name, "!MAP.ts")), initMap);
     await assertContinuousFile(name, 12);
+});
+
+test("ranged cache resumes across URL and encryption changes and only probes the selected first TS", async () => {
+    const name = "range-cache";
+    const flags = ["--range", "1-3", "--noMerge", "true"];
+    failSegments("/ts/segment-3.ts");
+    await download(name, "ts", ...flags);
+    const metadataPath = path.join(root, name, "download_metadata.json");
+    const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+    assert.equal(metadata.payload.forceRedownload, false);
+    assert.equal(metadata.originalPayload.range, "1-3");
+    assert.equal(metadata.playlist.totalSegments, 6);
+    assert.equal(metadata.playlist.selectedSegments, 3);
+    assert.deepEqual(metadata.playlist.selectedIndices, [1, 2, 3]);
+    assert.deepEqual(metadata.media.streams[0], { type: "video", codec: "h264", width: 320, height: 180 });
+    assert.equal(metadata.media.streams[1].sampleRate, 48000);
+    failSegments();
+    await download(name, "aes-ts", ...flags, "--concurrency", "2", "--streamMergeFMP4", "true", "--forceRedownload", "true");
+    assert.deepEqual(requests, ["/aes-ts/media.m3u8", "/aes-ts/key.bin", "/aes-ts/segment-1.ts", "/aes-ts/segment-3.ts"]);
+    const updated = JSON.parse(await readFile(metadataPath, "utf8"));
+    assert.equal(updated.createdAt, metadata.createdAt);
+    assert.equal(updated.payload.concurrency, 2);
+});
+
+test("incompatible ranges, segment counts and modes preserve cache until a successful forced probe", async () => {
+    const name = "cache-conflict";
+    const dir = path.join(root, name);
+    const metadataPath = path.join(dir, "download_metadata.json");
+    const old = path.join(dir, "tsFile", "000000.ts");
+    const partial = path.join(dir, "tsFile", "000002.ts.tmp.source-offset");
+    const unrelated = path.join(dir, "tsFile", "keep.ts");
+    const flags = ["--range", "0-2", "--noMerge", "true"];
+    failSegments();
+    await download(name, "ts", ...flags);
+    const before = await readFile(metadataPath);
+    await writeFile(partial, "42");
+    await writeFile(unrelated, "untouched");
+    assets.set(
+        "/short/media.m3u8",
+        Buffer.from(
+            assets
+                .get("/ts/media.m3u8")
+                .toString()
+                .replace(/#EXTINF:[^\n]+\nsegment-5.ts/, "")
+        )
+    );
+    failSegments();
+    await assert.rejects(download(name, "short", ...flags), (err) => /totalSegments/.test(err.stderr));
+    await assert.rejects(download(name, "ts", ...flags, "--streamMerge", "true"), (err) => /streamMerge/.test(err.stderr));
+    const changed = ["--range", "1-3", "--noMerge", "true"];
+    await assert.rejects(
+        download(name, "ts", ...changed),
+        (err) => /range/.test(err.stderr) && /forceRedownload/.test(err.stderr)
+    );
+    assert.ok(requests.every((p) => p.endsWith(".m3u8")));
+    failSegments("/ts/segment-1.ts");
+    await assert.rejects(download(name, "ts", ...changed, "--forceRedownload", "true"), (err) =>
+        /首分片下载失败/.test(err.stderr)
+    );
+    assert.deepEqual(await readFile(metadataPath), before);
+    assert.deepEqual(await readFile(old), assets.get("/ts/segment-0.ts"));
+    failSegments();
+    await download(name, "ts", ...changed, "--forceRedownload", "true");
+    assert.deepEqual(requests, ["/ts/media.m3u8", "/ts/segment-1.ts", "/ts/segment-2.ts", "/ts/segment-3.ts"]);
+    await assert.rejects(stat(old), { code: "ENOENT" });
+    await assert.rejects(stat(partial), { code: "ENOENT" });
+    assert.equal(await readFile(unrelated, "utf8"), "untouched");
+});
+
+test("missing or broken metadata requires explicit reset when cached media exists", async () => {
+    const name = "legacy-cache";
+    const metadata = path.join(root, name, "download_metadata.json");
+    const flags = ["--range", "1-2", "--noMerge", "true"];
+    failSegments();
+    await download(name, "ts", ...flags);
+    await unlink(metadata);
+    await assert.rejects(download(name, "ts", ...flags), (err) => /元数据缺失/.test(err.stderr));
+    await writeFile(metadata, "{");
+    await assert.rejects(download(name, "ts", ...flags), (err) => /损坏/.test(err.stderr));
+    failSegments();
+    await download(name, "ts", ...flags, "--forceRedownload", "true");
+    assert.ok(requests.includes("/ts/segment-2.ts"));
+    assert.equal(JSON.parse(await readFile(metadata)).version, 1);
+});
+
+test("a new TS resolution is detected by FFmpeg before overwriting any cached data", async () => {
+    const name = "resolution";
+    const flags = ["--range", "0-1", "--noMerge", "true"];
+    const dir = path.join(root, name);
+    const original = assets.get("/ts/segment-0.ts");
+    const small = await run(
+        "ffmpeg",
+        ["-v", "error", "-i", "pipe:0", "-vf", "scale=160:90", "-c:v", "libx264", "-c:a", "copy", "-f", "mpegts", "pipe:1"],
+        original
+    );
+    failSegments();
+    await download(name, "ts", ...flags);
+    assets.set("/small/media.m3u8", assets.get("/ts/media.m3u8"));
+    assets.set("/small/segment-0.ts", small);
+    assets.set("/small/segment-1.ts", small);
+    failSegments();
+    await assert.rejects(
+        download(name, "small", ...flags),
+        (err) => /音视频流参数变化/.test(err.stderr) && /160/.test(err.stderr)
+    );
+    assert.deepEqual(requests, ["/small/media.m3u8", "/small/segment-0.ts"]);
+    assert.deepEqual(await readFile(path.join(dir, "tsFile", "000000.ts")), original);
+    assert.ok(!(await readdir(dir)).some((f) => f.startsWith("probe-")));
+    failSegments();
+    await download(name, "small", ...flags, "--forceRedownload", "true");
+    assert.deepEqual(requests, ["/small/media.m3u8", "/small/segment-0.ts", "/small/segment-1.ts"]);
+    assert.deepEqual(await readFile(path.join(dir, "tsFile", "000001.ts")), small);
+});
+
+test("streaming resumes by probing a fresh MAP and protects the checkpoint on conflicts", async () => {
+    const name = "probe-map";
+    const dir = path.join(root, name);
+    const flags = ["--streamMerge", "true", "--streamMergeFMP4", "true"];
+    failSegments("/fmp4/segment-5.m4s");
+    await assert.rejects(download(name, "fmp4", ...flags), (err) => /末尾 1/.test(err.stderr));
+    const checkpoint = await readFile(path.join(dir, "stream_merge_state.json"));
+    const small = await run(
+        "ffmpeg",
+        [
+            "-v",
+            "error",
+            "-i",
+            "pipe:0",
+            "-vf",
+            "scale=160:90",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "copy",
+            "-movflags",
+            "empty_moov+frag_keyframe",
+            "-f",
+            "mp4",
+            "pipe:1",
+        ],
+        Buffer.concat([initMap, assets.get("/fmp4/segment-0.m4s")])
+    );
+    assets.set("/small-map/media.m3u8", assets.get("/fmp4/media.m3u8"));
+    assets.set("/small-map/init.mp4", small.subarray(0, small.indexOf("moof") - 4));
+    failSegments();
+    await assert.rejects(download(name, "fmp4", ...flags, "--streamMergeFMP4", "false"), (err) =>
+        /streamMergeFMP4/.test(err.stderr)
+    );
+    await assert.rejects(
+        download(name, "small-map", ...flags),
+        (err) => /音视频流参数变化/.test(err.stderr) && /160/.test(err.stderr)
+    );
+    assets.set("/small-map/init.mp4", Buffer.from("not a media file"));
+    await assert.rejects(download(name, "small-map", ...flags, "--forceRedownload", "true"), (err) =>
+        /FFmpeg 未能识别/.test(err.stderr)
+    );
+    assert.deepEqual(await readFile(path.join(dir, "!MAP.ts")), initMap);
+    assert.deepEqual(await readFile(path.join(dir, "stream_merge_state.json")), checkpoint);
+    failSegments();
+    await download(name, "fmp4", ...flags);
+    assert.deepEqual(requests, ["/fmp4/media.m3u8", "/fmp4/init.mp4", "/fmp4/segment-5.m4s"]);
+    await assertContinuousFile(name, 12);
+});
+
+test("forceRedownload discards old streaming output when switching to cached downloads", async () => {
+    for (const fmp4 of [true, false]) {
+        const name = `reset-stream-${fmp4}`;
+        const dir = path.join(root, name);
+        const flags = ["--streamMerge", "true", "--streamMergeFMP4", String(fmp4)];
+        failSegments("/ts/segment-5.ts");
+        await assert.rejects(download(name, "ts", ...flags), (err) => /末尾 1/.test(err.stderr));
+        const state = path.join(dir, "stream_merge_state.json");
+        const { parts } = JSON.parse(await readFile(state));
+        await stat(parts[0]);
+        failSegments();
+        await download(name, "ts", "--forceRedownload", "true");
+        await assert.rejects(stat(state), { code: "ENOENT" });
+        await assert.rejects(stat(parts[0]), { code: "ENOENT" });
+        assert.equal(requests.filter((p) => p.endsWith(".ts")).length, 6);
+        await assertContinuousFile(name, 12);
+    }
 });
 
 test("a Worker time range includes only the segments overlapping its boundaries", async () => {
@@ -333,7 +516,7 @@ test("a concurrent Worker resumes at the first unconfirmed tail segment", async 
 
     failSegments();
     await download(name, "ts", ...flags);
-    assert.deepEqual([...requests].sort(), ["/ts/media.m3u8", "/ts/segment-4.ts", "/ts/segment-5.ts"]);
+    assert.deepEqual([...requests].sort(), ["/ts/media.m3u8", "/ts/segment-0.ts", "/ts/segment-4.ts", "/ts/segment-5.ts"]);
     await assertContinuousFile(name, 12);
 });
 

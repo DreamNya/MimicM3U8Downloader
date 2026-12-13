@@ -1,5 +1,6 @@
 import { config } from "#src/common/cli.ts";
 import { logger } from "#src/common/logger.ts";
+import type { Segment } from "#src/core/m3u8Parser.ts";
 import { progressTracker } from "#src/core/progressTracker.ts";
 import type { FMP4Checkpoint } from "#src/core/transform/fMP4.ts";
 import fs from "node:fs/promises";
@@ -13,17 +14,19 @@ export function formatFileInfo(index: number, dir?: string): { fileName: string;
     return { fileName, filePath };
 }
 
-export async function initResumableDownload(): Promise<boolean> {
-    const files = await fs.readdir(config.tsDir);
+export async function initResumableDownload(segments: Segment[]): Promise<void> {
+    const files = new Set(await fs.readdir(config.tsDir));
     await Promise.all(
-        files.map(async (file) => {
-            const filePath = path.join(config.tsDir, file);
-            if (file.endsWith(".ts")) {
-                const { size } = await fs.stat(filePath);
-                progressTracker.recordSegmentDownloaded(file, size);
-                progressTracker.recordChunk(size);
-            } else if (file.endsWith(".tmp")) {
-                progressTracker.add("cache", file);
+        segments.map(async ({ index }) => {
+            const { fileName, filePath } = formatFileInfo(index, config.tsDir);
+            if (files.has(fileName)) {
+                const stat = await fs.lstat(filePath);
+                if (stat.isFile() && stat.size > 0) {
+                    progressTracker.recordSegmentDownloaded(fileName, stat.size);
+                    progressTracker.recordChunk(stat.size);
+                }
+            } else if (files.has(`${fileName}.tmp`)) {
+                progressTracker.add("cache", `${path.parse(fileName).name}.tmp`);
             }
         })
     );
@@ -31,9 +34,7 @@ export async function initResumableDownload(): Promise<boolean> {
     const count = progressTracker.size("success");
     if (count > 0) {
         logger.log(`➔ 断点续传分片数：${count}`);
-        return true;
     }
-    return false;
 }
 
 export interface StreamMergeState {
@@ -48,7 +49,7 @@ export interface StreamMergeState {
 /**
  * 读取并校验流式断点状态
  */
-async function readStreamMergeState(
+export async function initStreamMergeState(
     stateFilePath: string,
     currentTotalSegments: number,
     useFMP4: boolean
@@ -59,7 +60,7 @@ async function readStreamMergeState(
 
         // 校验结构、当前分片总数是否与历史记录完全一致
         if (
-            useFMP4 === state.useFMP4 &&
+            useFMP4 === state?.useFMP4 &&
             typeof state.nextOffset === "number" &&
             Number.isSafeInteger(state.nextOffset) &&
             state.nextOffset > 0 &&
@@ -68,10 +69,20 @@ async function readStreamMergeState(
             state.totalSegments === currentTotalSegments &&
             Array.isArray(state.parts) &&
             state.parts.length > 0 &&
-            state.parts.every((part) => typeof part === "string") &&
+            (!useFMP4 || state.parts.length === 1) &&
+            state.parts.every((part, index) => {
+                const name = useFMP4 ? "streamMerge.tmp.fmp4.mp4" : `part_${index}.mp4`;
+                return typeof part === "string" && path.resolve(part) === path.resolve(config.tempDir, name);
+            }) &&
             (state.skippedCount === undefined ||
                 (Number.isSafeInteger(state.skippedCount) && state.skippedCount >= 0 && state.skippedCount < state.nextOffset))
         ) {
+            for (const part of state.parts) {
+                const stat = await fs.lstat(part);
+                if (!stat.isFile() || !stat.size || (useFMP4 && state.fmp4 && stat.size < state.fmp4.byteLength)) {
+                    return null;
+                }
+            }
             return {
                 useFMP4: state.useFMP4,
                 nextOffset: state.nextOffset,
@@ -81,18 +92,13 @@ async function readStreamMergeState(
                 fmp4: state.fmp4,
             };
         }
-    } catch {
-        // 文件不存在、损坏或解析失败
+    } catch (err) {
+        // 权限和磁盘错误不能当作缓存冲突处理。
+        if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== "ENOENT") {
+            throw err;
+        }
     }
     return null;
-}
-
-export function initStreamMergeState(
-    stateFilePath: string,
-    currentTotalSegments: number,
-    useFMP4: boolean
-): Promise<StreamMergeState | null> {
-    return readStreamMergeState(stateFilePath, currentTotalSegments, useFMP4);
 }
 
 /**

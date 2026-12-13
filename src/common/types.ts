@@ -43,9 +43,16 @@ export interface DownloadOptions {
      * @default 3
      */
     maxRetries: number;
-    /** 跳过最终下载失败的非首个媒体分片 */
+    /**
+     * 分片下载失败后是否跳过
+     * @default false
+     */
     skipFailedSegments: boolean;
-    /** 最多可跳过的媒体分片数或百分比。数值小于 1 表示无上限。 */
+    /**
+     * 最多可跳过的失败分片数
+     * * ⚠️ 数值小于 1 表示无上限
+     * @default 0
+     */
     maxFailedSegments: number | string;
     /**
      * 数据下载超时（毫秒）
@@ -100,6 +107,11 @@ export interface DownloadOptions {
      * @default false
      */
     forceMerge: boolean;
+    /**
+     * 断点续传缓存校验失败后是否强制清空缓存重新下载
+     * @default false
+     */
+    forceRedownload: boolean;
     /**
      * 下载完毕后删除临时文件夹
      * @default false

@@ -204,6 +204,9 @@ export async function verify(options, fixtures) {
                 );
                 const segmentRequests = requests.map(({ name }) => name).filter((name) => /\/segment-\d+\./.test(name));
                 const expectedRequests = expectedIndexes.map((index) => `/${name}/segment-${index}.${extension}`);
+                if (options.scenario === "resume" && extension === "ts") {
+                    expectedRequests.push(`/${name}/segment-0.ts`);
+                }
                 if (["retry", "skip", "resume"].includes(options.scenario)) {
                     expectedRequests.push(failedSegment);
                 }

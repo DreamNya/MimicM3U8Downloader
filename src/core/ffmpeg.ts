@@ -68,31 +68,52 @@ function monitorFFmpegProcess(
     });
 }
 
-export async function parseSegmentInfo(filePath: string): Promise<string> {
+type MediaStreamInfo =
+    | { type: "video"; codec: string; width: number; height: number }
+    | { type: "audio"; codec: string; sampleRate: number; channelLayout: string };
+
+export interface MediaInfo {
+    description: string;
+    streams: MediaStreamInfo[];
+}
+
+export async function parseSegmentInfo(filePath: string): Promise<MediaInfo> {
     const info = await getVideoInfo(filePath);
     const lines = info.split(/\r?\n/);
     const formattedInfo: string[] = [];
+    const streams: MediaStreamInfo[] = [];
 
-    const regexPattern = /Stream #\d+:(\d+)(?:\[(0x[0-9a-fA-F]+)\])?(?:\([a-zA-Z]+\))?:\s*(Video|Audio|Data):\s*(.*)/i;
+    const regexPattern = /^\s*Stream #\d+:(\d+)(?:\[([^\]]+)\])?(?:\([^)]+\))?:\s*(Video|Audio|Data):\s*(.*)/;
 
     for (const line of lines) {
-        if (line.includes("Stream #")) {
-            const match = line.match(regexPattern);
+        const match = line.match(regexPattern);
+        if (!match) {
+            continue;
+        }
+        const [, index, pid = `Index_${index}`, type, content] = match;
 
-            if (match) {
-                const streamIndex = match[1]; // 流索引 (如 0, 1)
-                const pid = match[2] || `Index_${streamIndex}`; // TS 有 PID 则用 PID，MP4 没有则用索引替代
-                const type = match[3]; // 提取 Video/Audio/Data
-                const content = match[4]; // 提取详细描述
+        formattedInfo.push(`PID ${pid}: ${type} ${content.trim()}`);
 
-                // 去除编码格式多余参数
-                const cleanedContent = content.replace(/\s*\([^)]+\)\s*\([^)]+\)/g, "").replace(/, start [ .\d]+/, "");
-
-                formattedInfo.push(`PID ${pid}: ${type} ${cleanedContent.trim()}`);
+        // PID、起始时间、估算码率等只做展示，MAP 中也不一定有帧率和像素格式。
+        const codec = content.split(/[\s,]/, 1)[0].toLowerCase();
+        if (type === "Video") {
+            const size = content.match(/,\s*(\d+)x(\d+)\b/);
+            if (!size || !Number(size[1]) || !Number(size[2])) {
+                throw new Error("FFmpeg 未能识别视频分辨率");
             }
+            streams.push({ type: "video", codec, width: Number(size[1]), height: Number(size[2]) });
+        } else if (type === "Audio") {
+            const audio = content.match(/,\s*(\d+) Hz,\s*([^,]+)/);
+            if (!audio) {
+                throw new Error("FFmpeg 未能识别音频参数");
+            }
+            streams.push({ type: "audio", codec, sampleRate: Number(audio[1]), channelLayout: audio[2].trim() });
         }
     }
-    return formattedInfo.join("\n");
+    if (!streams.length || streams.some(({ codec }) => !codec || codec === "none" || codec === "unknown")) {
+        throw new Error("FFmpeg 未能识别音视频流，请检查首分片或 MAP 文件");
+    }
+    return { description: formattedInfo.join("\n"), streams };
 }
 
 function createFFmpegMergeProcess(outputFile: string): {
