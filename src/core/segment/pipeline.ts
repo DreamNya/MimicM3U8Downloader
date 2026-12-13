@@ -126,7 +126,7 @@ export async function* downloadSegmentsInOrder(options: OrderedDownloadOptions):
             })
                 .then((buf) => {
                     progressTracker.recordSegmentDownloaded(fileName, buf.length);
-                    progressTracker.print();
+                    progressTracker.printThrottled();
                     return { index: segIndex, buffer: buf };
                 })
                 .catch((err: unknown) => {

@@ -17,6 +17,8 @@ class ProgressTracker {
     #lastBytes = 0;
     #currentSpeed = 0;
     #timer: NodeJS.Timeout | null = null;
+    #lastImmediatePrint = -Infinity;
+    #printPending = false;
 
     #sets: Record<RecordType, Set<string>> = {
         success: new Set(),
@@ -28,6 +30,7 @@ class ProgressTracker {
         this.#totalCount = totalCount;
         this.#streamProgress = streamProgress && { ...streamProgress, writtenThisRun: 0 };
         this.#lastBytes = this.#downloadedBytes;
+        this.#lastImmediatePrint = -Infinity;
         this.#timer = setInterval(() => {
             const deltaBytes = this.#downloadedBytes - this.#lastBytes;
             this.#currentSpeed = Math.max(0, deltaBytes);
@@ -39,7 +42,7 @@ class ProgressTracker {
     recordStreamSegmentWritten(): void {
         if (this.#streamProgress) {
             this.#streamProgress.writtenThisRun++;
-            this.print();
+            this.printThrottled();
         }
     }
 
@@ -47,6 +50,9 @@ class ProgressTracker {
         if (this.#timer) {
             clearInterval(this.#timer);
             this.#timer = null;
+            if (this.#printPending) {
+                this.print();
+            }
             this.#totalCount = undefined;
             logger.endProgress();
         }
@@ -91,7 +97,18 @@ class ProgressTracker {
         return this.#sets[type].size;
     }
 
+    printThrottled(): void {
+        const now = performance.now();
+        if (now - this.#lastImmediatePrint < 500) {
+            this.#printPending = true;
+            return;
+        }
+        this.#lastImmediatePrint = now;
+        this.print();
+    }
+
     print(): void {
+        this.#printPending = false;
         if (!this.#totalCount) {
             return;
         }

@@ -151,7 +151,7 @@ export async function streamMergeWithFFmpeg(options: StreamMergeOptions): Promis
             progressTracker.add("failed", String(index));
         }
         if (confirmedSkips > firstNewSkip) {
-            progressTracker.print();
+            progressTracker.printThrottled();
         }
     };
 

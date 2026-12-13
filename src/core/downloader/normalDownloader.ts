@@ -63,7 +63,7 @@ async function downloadAllSegments(segments: Segment[], sanitizeMpegTs: boolean,
                         throw segmentFailureLimitError(failureLimit, new Error(result.failedMessage));
                     }
                 }
-                progressTracker.print();
+                progressTracker.printThrottled();
             } catch (err) {
                 if (controller.signal.aborted) {
                     return;
