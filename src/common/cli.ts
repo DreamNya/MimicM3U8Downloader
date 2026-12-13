@@ -1,6 +1,7 @@
 import { logger } from "#src/common/logger.ts";
 import type { DownloadInputConfig, DownloadOptions, DownloadRuntimeConfig, UserPayload } from "#src/common/types.ts";
 import { ATOB, safetyExit, sanitizeFilename, typedEntries } from "#src/common/utils.ts";
+import { readMetadata } from "#src/core/downloader/metadataFile.ts";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isSea } from "node:sea";
@@ -40,7 +41,7 @@ const defaultConfig: DownloadOptions = {
 export const { config, originalPayload, payload } = await initConfig().catch(async (err) => {
     console.error(err);
     process.exitCode = 1;
-    return await safetyExit(true);
+    return await safetyExit(Boolean(process.stdin.isTTY));
 });
 
 logger.init(config.tempDir);
@@ -71,25 +72,58 @@ async function initConfig(): Promise<{
         })
     );
 
-    const userConfig: UserPayload = parseUserConfig(values, defaultConfig);
+    const input = parseUserConfig(values, defaultConfig);
+    const resume = /^file:\/\//i.test(input.url) ? await loadResumeTask(input.url) : undefined;
+    const userConfig = resume ? { ...input, ...resume.target } : input;
 
     const payload = {
         ...defaultConfig,
         ...globalConfig,
+        ...resume?.payload,
         ...userConfig,
     };
-    const config = await formatConfig(payload);
+    const config = await formatConfig(payload, resume?.tempDir);
 
-    if (!config.url || !config.saveName || !config.workDir) {
-        throw new Error("❌ 错误：配置中缺少核心参数 url / saveName / workDir");
-    }
     return { config, originalPayload: userConfig, payload: { ...payload, saveName: config.saveName, workDir: config.workDir } };
 }
 
-async function formatConfig(config: DownloadInputConfig): Promise<DownloadRuntimeConfig> {
+async function loadResumeTask(fileUrl: string) {
+    const location = new URL(fileUrl);
+    if (location.hostname || location.search || location.hash || location.pathname.startsWith("//")) {
+        throw new Error("file:// 必须指向本地下载临时目录，不能包含远程主机、查询参数或片段");
+    }
+    const tempDir = fileURLToPath(location);
+    if (!(await fs.stat(tempDir)).isDirectory()) {
+        throw new Error("file:// 必须指向下载临时目录");
+    }
+    const metadata = await readMetadata(tempDir);
+    if (!metadata) {
+        throw new Error("下载临时目录中的 download_metadata.json 缺失、损坏或版本不兼容");
+    }
+    const { url, workDir, saveName } = metadata.payload;
+    const source = typeof url === "string" && URL.parse(url);
+    if (
+        !source ||
+        !["http:", "https:"].includes(source.protocol) ||
+        typeof workDir !== "string" ||
+        typeof saveName !== "string"
+    ) {
+        throw new Error("download_metadata.json 中的 payload 缺少有效的 url / workDir / saveName");
+    }
+    return { tempDir, payload: metadata.payload, target: { url, workDir, saveName } };
+}
+
+async function formatConfig(config: DownloadOptions & UserPayload, resumeDir?: string): Promise<DownloadRuntimeConfig> {
+    const workDir = config.workDir?.replace(/\/$/, "");
+    if (!config.url || !workDir) {
+        throw new Error("❌ 错误：配置中缺少核心参数 url / workDir");
+    }
     const { skipFailedSegments, maxFailedSegments, totalTimeout } = config;
     if (typeof config.forceRedownload !== "boolean") {
         throw new Error("forceRedownload 必须是布尔值");
+    }
+    if (typeof config.enableDelAfterDone !== "boolean") {
+        throw new Error("enableDelAfterDone 必须是布尔值");
     }
     if (typeof skipFailedSegments !== "boolean") {
         throw new Error("skipFailedSegments 必须是布尔值");
@@ -108,8 +142,11 @@ async function formatConfig(config: DownloadInputConfig): Promise<DownloadRuntim
     }
 
     const saveName = sanitizeFilename(config.saveName);
-    const workDir = config.workDir.replace(/\/$/, "");
     const tempDir = path.join(workDir, saveName);
+    // 在创建目录及初始化日志之前，确保历史配置不会将操作重定向到其他任务。
+    if (resumeDir && (saveName !== config.saveName || path.relative(resumeDir, tempDir) !== "")) {
+        throw new Error("file:// 指定的目录与历史 workDir / saveName 不匹配，请使用原下载临时目录");
+    }
     const tsDir = path.join(tempDir, "tsFile");
     const outputFile = path.join(workDir, `${saveName}.mp4`);
 

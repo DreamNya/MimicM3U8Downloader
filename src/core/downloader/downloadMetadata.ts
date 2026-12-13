@@ -7,11 +7,11 @@ import { initStreamMergeState, type StreamMergeState } from "#src/core/segment/s
 import fs from "node:fs/promises";
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import { type DownloadMetadata, metadataFileName, metadataVersion, readMetadata } from "./metadataFile.ts";
 
-const metadataPath = path.join(config.tempDir, "download_metadata.json");
-const version = 1;
+type Playlist = DownloadMetadata["playlist"];
 
-export function describePlaylist(parsed: ParsedM3u8, segments: Segment[], selectedDuration: number) {
+export function describePlaylist(parsed: ParsedM3u8, segments: Segment[], selectedDuration: number): Playlist {
     return {
         totalSegments: parsed.segments.length,
         selectedSegments: segments.length,
@@ -21,17 +21,6 @@ export function describePlaylist(parsed: ParsedM3u8, segments: Segment[], select
         // 时间范围相同也可能选中不同的分片。
         selectedIndices: config.range ? segments.map(({ index }) => index) : undefined,
     };
-}
-
-type Playlist = ReturnType<typeof describePlaylist>;
-interface DownloadMetadata {
-    version: number;
-    createdAt: string;
-    updatedAt: string;
-    originalPayload: typeof originalPayload;
-    payload: typeof payload;
-    playlist: Playlist;
-    media: MediaInfo;
 }
 
 // 仅信任本地目录中符合下载器命名规则的文件，不能根据历史 JSON 中的路径删除文件。
@@ -45,26 +34,6 @@ async function listCacheFiles() {
     return [...files.map((name) => path.join(config.tempDir, name)), ...segments.map((name) => path.join(config.tsDir, name))];
 }
 
-async function readMetadata(): Promise<DownloadMetadata | undefined> {
-    try {
-        const data = JSON.parse(await fs.readFile(metadataPath, "utf8")) as DownloadMetadata;
-        if (
-            data?.version === version &&
-            data.payload &&
-            data.playlist &&
-            typeof data.media?.description === "string" &&
-            Array.isArray(data.media?.streams) &&
-            data.media.streams.length
-        ) {
-            return data;
-        }
-    } catch (err) {
-        if (!(err instanceof SyntaxError) && (err as NodeJS.ErrnoException).code !== "ENOENT") {
-            throw err;
-        }
-    }
-}
-
 function checkConflicts(conflicts: string[]) {
     if (conflicts.length && !config.forceRedownload) {
         throw new Error(
@@ -75,7 +44,7 @@ function checkConflicts(conflicts: string[]) {
 
 export async function inspectCache(playlist: Playlist, stateFilePath: string) {
     const files = await listCacheFiles();
-    const previous = files.length ? await readMetadata() : undefined;
+    const previous = files.length ? await readMetadata(config.tempDir) : undefined;
     const conflicts: string[] = [];
     if (previous) {
         for (const key of ["range", "streamMerge", "streamMergeFMP4"] as const) {
@@ -119,7 +88,7 @@ export async function saveMetadata(cache: Awaited<ReturnType<typeof inspectCache
     checkConflicts(conflicts);
     const now = new Date().toISOString();
     const metadata: DownloadMetadata = {
-        version,
+        version: metadataVersion,
         createdAt: conflicts.length ? now : (previous?.createdAt ?? now),
         updatedAt: now,
         originalPayload,
@@ -127,7 +96,7 @@ export async function saveMetadata(cache: Awaited<ReturnType<typeof inspectCache
         playlist,
         media,
     };
-    const temp = path.join(probeDir, "download_metadata.json.tmp");
+    const temp = path.join(probeDir, `${metadataFileName}.tmp`);
     await fs.writeFile(temp, JSON.stringify(metadata, null, 2), { mode: 0o600 });
     if (conflicts.length) {
         logger.warn(`下载任务与历史缓存不兼容：\n${conflicts.join("\n")}\n已启用 forceRedownload，清理缓存并重新下载`);
@@ -136,6 +105,6 @@ export async function saveMetadata(cache: Awaited<ReturnType<typeof inspectCache
         );
         await Promise.all([...files, ...extra.map((name) => path.join(config.tempDir, name))].map((file) => fs.unlink(file)));
     }
-    await fs.rename(temp, metadataPath);
+    await fs.rename(temp, path.join(config.tempDir, metadataFileName));
     return conflicts.length ? null : streamState;
 }

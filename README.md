@@ -21,9 +21,9 @@ GitHub: <https://github.com/DreamNya/MimicM3U8Downloader>
 - **FFmpeg 自动封装**：分片下载完成后自动调用 FFmpeg，实现无损、快速的合并与封装
 - **三模一体化运行**
 
-    1. **CLI 模式**：直接通过 Node.js 调用下载器
-    2. **URL Protocol 协议**：支持浏览器或外部网页通过URL Protocol 协议唤醒下载器
-    3. **HTTP 本地服务**：通过本地服务器 http 请求，一键唤醒下载器
+  1. **CLI 模式**：直接通过 Node.js 调用下载器
+  2. **URL Protocol 协议**：支持浏览器或外部网页通过URL Protocol 协议唤醒下载器
+  3. **HTTP 本地服务**：通过本地服务器 http 请求，一键唤醒下载器
 
 ### 预览
 
@@ -178,6 +178,7 @@ https://wwbwh.lanzouw.com/b01d72je4h
 #### 断点续传与缓存校验
 
 同一 `workDir` 和 `saveName` 共用一个临时目录
+
 > 请避免不同视频任务使用相同 `workDir` 和 `saveName`
 
 - 下载器在临时目录的 `download_metadata.json` 中保存原始 Payload、生效配置、分片总数、选中数量、时长、MAP 标记以及 FFmpeg 解析的音视频信息
@@ -185,6 +186,47 @@ https://wwbwh.lanzouw.com/b01d72je4h
   - 视频合并非关键参数不会进行校验，例如：URL、鉴权信息、密钥、IV、并发数等
   - 关键参数校验**通过**后，下载器会将当前任务和断点续传任务*视为*同一任务，继续进行下载合并
   - 关键参数校验**失败**后，如果参数`forceRedownload`仍默认为`false`则抛出错误终止下载，显式传入`true`后将清空旧缓存重新下载
+
+#### 通过本地临时目录恢复任务断点续传
+
+当 `url` 以 `file:///` 开头，则本次下载将从本地临时目录恢复任务
+
+> `url` 指向的目录必须包含原任务元数据 `download_metadata.json`
+
+- 传入的以 `file:///` 开头的 `url` 仅用于定位临时目录
+  - 实际下载`url`、`workDir` 和 `saveName` 均取自临时目录的`download_metadata.json`
+  - 对于动态或鉴权 M3U8 请传入完整`url`，而非以这种方式断点续传
+- 其余参数按「本次显式传入 > 历史生效配置 `payload` > 当前全局配置 > 默认值」覆盖
+  - `headers` 将整体替换，传入 `{}` 可清空
+- 元数据缺失、损坏、版本不兼容或目录与历史路径不符时将抛出错误终止下载
+
+##### 请求示例
+
+```bash
+node src/bin/worker.ts --url "file:///D:/m3u8/测试视频"
+
+MimicM3U8Downloader --url  "file:///D:/m3u8/测试视频"
+
+GM_xmlhttpRequest({
+    url: "http://127.0.0.1:12345",
+    method: "POST",
+    headers: {
+        "Content-Type": "application/json",
+    },
+    data: JSON.stringify({
+        url: "file:///D:/m3u8/测试视频",
+    }),
+    onload: (xhr) => console.log(xhr),
+});
+
+curl -X POST "http://127.0.0.1:12345" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "url": "file:///D:/m3u8/测试视频",
+  }'
+```
+
+> CLI、URL Protocol 和 HTTP Server 均支持通过本地临时目录恢复任务断点续传
 
 #### range设置格式
 
@@ -222,14 +264,14 @@ Payload 格式参考
 
 ```json
 {
-    "url": "https://example.com/target.m3u8",
-    "saveName": "视频保存名称",
-    "workDir": "D:/m3u8",
-    "headers": {
-        "Referer": "https://example.com/",
-        "Origin": "https://example.com/",
-        "Cookie": "XXX"
-    }
+  "url": "https://example.com/target.m3u8",
+  "saveName": "视频保存名称",
+  "workDir": "D:/m3u8",
+  "headers": {
+    "Referer": "https://example.com/",
+    "Origin": "https://example.com/",
+    "Cookie": "XXX"
+  }
 }
 ```
 
@@ -237,7 +279,7 @@ Payload 格式参考
 
 ```ts
 function BTOA(str: string): string {
-    return btoa(String.fromCodePoint(...new TextEncoder().encode(str)));
+  return btoa(String.fromCodePoint(...new TextEncoder().encode(str)));
 }
 ```
 
@@ -246,7 +288,7 @@ function BTOA(str: string): string {
 ### 模式一：CLI 命令行
 
 直接在CLI中通过`--`传递参数  
-*--headers必须为标准JSON*
+_--headers必须为标准JSON_
 
 - **Node.js模式**
 
@@ -346,21 +388,21 @@ MimicM3U8Downloader
 
 ```javascript
 GM_xmlhttpRequest({
-    url: "http://127.0.0.1:12345",
-    method: "POST",
+  url: "http://127.0.0.1:12345",
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+  },
+  data: JSON.stringify({
+    url: "https://example.com/target.m3u8",
+    saveName: "视频保存名称",
+    workDir: "D:/m3u8",
     headers: {
-        "Content-Type": "application/json",
+      Referer: location.href,
+      Origin: location.origin,
     },
-    data: JSON.stringify({
-        url: "https://example.com/target.m3u8",
-        saveName: "视频保存名称",
-        workDir: "D:/m3u8",
-        headers: {
-            Referer: location.href,
-            Origin: location.origin,
-        },
-    }),
-    onload: (xhr) => console.log(xhr),
+  }),
+  onload: (xhr) => console.log(xhr),
 });
 ```
 
@@ -438,7 +480,6 @@ npm run test:hls:resume          # 完整 Worker 的 AES-128 fMP4 续传
 ### TODO
 
 - [ ] SAMPLE-AES解密 （不含DRM）
-- [ ] 解析本地m3u8
 - [ ] 前端GUI
 
 ---

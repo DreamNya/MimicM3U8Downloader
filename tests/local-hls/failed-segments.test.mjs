@@ -4,7 +4,7 @@ import { appendFile, mkdtemp, readdir, readFile, stat, unlink, writeFile } from 
 import os from "node:os";
 import path from "node:path";
 import { after, before, test } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { getFixtures, removeRun, run, serveFixtures } from "./fixtures.mjs";
 import { checkTimeline } from "./media.mjs";
@@ -60,12 +60,17 @@ function failSegments(...paths) {
     for (const segment of paths) missing.add(segment);
 }
 
+function runWorker(args, nodeArgs = []) {
+    return exec(process.execPath, [...nodeArgs, "src/bin/worker.ts", ...args], {
+        cwd: repo,
+        timeout: 20_000,
+        env: { ...process.env, NO_PROXY: "127.0.0.1,localhost" },
+    });
+}
+
 function startDownload(name, format, options, nodeArgs = []) {
-    return exec(
-        process.execPath,
+    return runWorker(
         [
-            ...nodeArgs,
-            "src/bin/worker.ts",
             "--url",
             `${server.origin}/${format}/media.m3u8`,
             "--saveName",
@@ -102,7 +107,7 @@ function startDownload(name, format, options, nodeArgs = []) {
             "1",
             ...options,
         ],
-        { cwd: repo, timeout: 20_000, env: { ...process.env, NO_PROXY: "127.0.0.1,localhost" } }
+        nodeArgs
     );
 }
 
@@ -148,6 +153,80 @@ test("ranged cache resumes across URL and encryption changes and only probes the
     const updated = JSON.parse(await readFile(metadataPath, "utf8"));
     assert.equal(updated.createdAt, metadata.createdAt);
     assert.equal(updated.payload.concurrency, 2);
+});
+
+test("file:// restores the effective payload, ignores target overrides and can resume repeatedly", async () => {
+    const name = "续传 #1";
+    const dir = path.join(root, name);
+    const url = pathToFileURL(dir).href;
+    const metadataPath = path.join(dir, "download_metadata.json");
+    failSegments("/ts/segment-3.ts");
+    await download(name, "ts", "--range", "1-3", "--noMerge", "true", "--headers", '{"X-Old":"value"}');
+    const metadata = JSON.parse(await readFile(metadataPath, "utf8"));
+    // Simulate a range inherited from global settings instead of a user override.
+    delete metadata.originalPayload.range;
+    await writeFile(metadataPath, JSON.stringify(metadata));
+
+    failSegments();
+    const ignored = path.join(root, "ignored");
+    const input = { url, workDir: ignored, saveName: "other", concurrency: 2, headers: {}, skipFailedSegments: false };
+    await runWorker(["--arg", "m3u8mimic://" + Buffer.from(JSON.stringify(input)).toString("base64")]);
+    assert.deepEqual(requests, ["/ts/media.m3u8", "/ts/segment-1.ts", "/ts/segment-3.ts"]);
+    await assert.rejects(stat(ignored), { code: "ENOENT" });
+    const updated = JSON.parse(await readFile(metadataPath, "utf8"));
+    assert.deepEqual(updated.payload, { ...metadata.payload, concurrency: 2, headers: {}, skipFailedSegments: false });
+    assert.equal(updated.originalPayload.url, metadata.payload.url);
+    assert.equal(updated.createdAt, metadata.createdAt);
+
+    failSegments();
+    await runWorker(["--url", url + "/"]);
+    assert.deepEqual(requests, ["/ts/media.m3u8", "/ts/segment-1.ts"]);
+    assert.deepEqual(JSON.parse(await readFile(metadataPath)).payload, updated.payload);
+});
+
+test("file:// keeps the cache compatibility checks and honors explicit forceRedownload", async () => {
+    const name = "resume-conflict";
+    const dir = path.join(root, name);
+    const args = ["--url", pathToFileURL(dir).href, "--range", "1-2"];
+    failSegments();
+    await download(name, "ts", "--range", "0-1", "--noMerge", "true");
+    const metadataPath = path.join(dir, "download_metadata.json");
+    const before = await readFile(metadataPath);
+    failSegments();
+    await assert.rejects(runWorker(args), (err) => /range/.test(err.stderr) && /forceRedownload/.test(err.stderr));
+    assert.deepEqual(requests, ["/ts/media.m3u8"]);
+    assert.deepEqual(await readFile(metadataPath), before);
+    failSegments();
+    await runWorker([...args, "--forceRedownload", "true"]);
+    assert.deepEqual(requests, ["/ts/media.m3u8", "/ts/segment-1.ts", "/ts/segment-2.ts"]);
+});
+
+test("file:// rejects invalid metadata and mismatched directories before making requests or creating files", async () => {
+    const name = "invalid-resume";
+    const dir = path.join(root, name);
+    const metadataPath = path.join(dir, "download_metadata.json");
+    const args = ["--url", pathToFileURL(dir).href, "--forceRedownload", "true"];
+    failSegments();
+    await download(name, "ts", "--range", "0-1", "--noMerge", "true");
+    const metadata = JSON.parse(await readFile(metadataPath));
+    failSegments();
+    await assert.rejects(runWorker(["--url", pathToFileURL(metadataPath).href]), (err) => /临时目录/.test(err.stderr));
+    await assert.rejects(runWorker(["--url", "file://example.test/share"]), (err) => /本地/.test(err.stderr));
+    await unlink(metadataPath);
+    await assert.rejects(runWorker(args), (err) => /download_metadata.json/.test(err.stderr));
+    await writeFile(metadataPath, "{");
+    await assert.rejects(runWorker(args), (err) => /download_metadata.json/.test(err.stderr));
+    await writeFile(metadataPath, JSON.stringify({ ...metadata, version: 999 }));
+    await assert.rejects(runWorker(args), (err) => /版本不兼容/.test(err.stderr));
+    await writeFile(metadataPath, JSON.stringify({ ...metadata, payload: { ...metadata.payload, url: args[1] } }));
+    await assert.rejects(runWorker(args), (err) => /payload/.test(err.stderr));
+    await writeFile(metadataPath, JSON.stringify({ ...metadata, payload: { ...metadata.payload, enableDelAfterDone: "false" } }));
+    await assert.rejects(runWorker(args), (err) => /enableDelAfterDone/.test(err.stderr));
+    metadata.payload.saveName = "other-task";
+    await writeFile(metadataPath, JSON.stringify(metadata));
+    await assert.rejects(runWorker(args), (err) => /不匹配/.test(err.stderr));
+    await assert.rejects(stat(path.join(root, "other-task")), { code: "ENOENT" });
+    assert.deepEqual(requests, []);
 });
 
 test("incompatible ranges, segment counts and modes preserve cache until a successful forced probe", async () => {
@@ -240,7 +319,7 @@ test("a new TS resolution is detected by FFmpeg before overwriting any cached da
     assert.deepEqual(await readFile(path.join(dir, "tsFile", "000001.ts")), small);
 });
 
-test("streaming resumes by probing a fresh MAP and protects the checkpoint on conflicts", async () => {
+test("streaming file:// resume probes a fresh MAP and protects the checkpoint on conflicts", async () => {
     const name = "probe-map";
     const dir = path.join(root, name);
     const flags = ["--streamMerge", "true", "--streamMergeFMP4", "true"];
@@ -285,7 +364,7 @@ test("streaming resumes by probing a fresh MAP and protects the checkpoint on co
     assert.deepEqual(await readFile(path.join(dir, "!MAP.ts")), initMap);
     assert.deepEqual(await readFile(path.join(dir, "stream_merge_state.json")), checkpoint);
     failSegments();
-    await download(name, "fmp4", ...flags);
+    await runWorker(["--url", pathToFileURL(dir).href]);
     assert.deepEqual(requests, ["/fmp4/media.m3u8", "/fmp4/init.mp4", "/fmp4/segment-5.m4s"]);
     await assertContinuousFile(name, 12);
 });

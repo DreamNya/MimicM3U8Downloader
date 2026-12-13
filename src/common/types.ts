@@ -137,4 +137,5 @@ export interface DownloadWorkspace {
 
 export type DownloadInputConfig = DownloadTarget & DownloadOptions;
 export type DownloadRuntimeConfig = DownloadInputConfig & DownloadWorkspace;
-export type UserPayload = DownloadTarget & Partial<DownloadOptions>;
+/** file:// 续传时，workDir 和 saveName 从历史配置恢复 */
+export type UserPayload = Pick<DownloadTarget, "url"> & Partial<DownloadInputConfig>;
